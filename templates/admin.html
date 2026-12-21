@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}Admin · Seva Tracker{% endblock %}
+{% block page_class %}wide{% endblock %}
+{% block content %}
+<header class="top">
+  <span class="brand-sm">Seva Tracker</span>
+  <span class="who">Admin: <strong>{{ session.username }}</strong>
+    <a href="{{ url_for('dashboard') }}">My seva</a>
+    <a href="{{ url_for('logout') }}">Sign out</a></span>
+</header>
+
+<main>
+  <div class="admin-title">
+    <div>
+      <h1>All satsangis</h1>
+      <p class="card-sub">{{ range_labels[rng] }} · completed seva only</p>
+    </div>
+    <nav class="ranges" aria-label="Date range">
+      {% for key, label in range_labels.items() %}
+        <a href="{{ url_for('admin', range=key) }}" {% if key == rng %}aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+  </div>
+
+  <section class="tiles" aria-label="Summary">
+    <div class="tile">
+      <p class="tile-label">Total seva</p>
+      <p class="tile-value">{{ stats.total | hm }}</p>
+      <p class="tile-sub">Home {{ stats.home | hm }} · SH {{ stats.sh | hm }}</p>
+    </div>
+    <div class="tile">
+      <p class="tile-label">Sessions</p>
+      <p class="tile-value">{{ stats.sessions }}</p>
+      <p class="tile-sub">{% if stats.sessions %}avg {{ (stats.total / stats.sessions) | hm }} each{% else %}none yet{% endif %}</p>
+    </div>
+    <div class="tile">
+      <p class="tile-label">Satsangis who served</p>
+      <p class="tile-value">{{ stats.serving }}</p>
+      <p class="tile-sub">with seva in {{ range_labels[rng] | lower }}</p>
+    </div>
+    <div class="tile">
+      <p class="tile-label">Doing seva right now</p>
+      <p class="tile-value">{% if stats.active %}<span class="live-dot" aria-hidden="true"></span>{% endif %}{{ stats.active }}</p>
+      <p class="tile-sub">sessions in progress</p>
+    </div>
+  </section>
+
+  <section class="charts">
+    <div class="card">
+      <h2>Hours of seva per day</h2>
+      <ul class="legend">
+        <li style="--c: var(--home)">Seva at Home</li>
+        <li style="--c: var(--sh)">SH (Satsang Hall)</li>
+      </ul>
+      <div class="viz" id="chart-days" role="img" aria-label="Stacked columns of seva hours per day, split into Seva at Home and SH"></div>
+    </div>
+    <div class="card">
+      <h2>Hours by satsangi</h2>
+      <ul class="legend">
+        <li style="--c: var(--home)">Home</li>
+        <li style="--c: var(--sh)">SH</li>
+      </ul>
+      <div class="viz" id="chart-people" role="img" aria-label="Horizontal bars of seva hours per satsangi; full numbers in the table below"></div>
+    </div>
+  </section>
+
+  <section class="card stack-card">
+    <div class="card-head">
+      <h2>Every satsangi</h2>
+      <a class="btn btn-quiet" href="{{ url_for('admin_export') }}">Download all records (CSV)</a>
+    </div>
+    <p class="card-sub">Satsangis with seva in {{ range_labels[rng] | lower }}, most hours first.</p>
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>Satsangi</th><th>Hazri ID</th><th class="num">Sessions</th><th class="num">Home</th><th class="num">SH</th><th class="num">Total</th><th>Last seva</th><th>Now</th></tr></thead>
+      <tbody>
+      {% for p in rows %}
+        <tr>
+          <td>{{ p.username }} {% if p.is_admin %}<span class="pill pill-admin">admin</span>{% endif %}</td>
+          <td class="muted">{{ p.user_id }}</td>
+          <td class="num">{{ p.sessions }}</td>
+          <td class="num">{{ p.home | hm }}</td>
+          <td class="num">{{ p.sh | hm }}</td>
+          <td class="num"><strong>{{ p.total | hm }}</strong></td>
+          <td class="muted">{{ p.last or '—' }}</td>
+          <td>{% if p.active %}<span class="pill" title="Started {{ p.active.start_time }}"><span class="live-dot" aria-hidden="true"></span>{{ 'Home' if p.active.seva_type == 'Seva at Home' else 'SH' }} since {{ p.active.start_time[11:16] }}</span>{% endif %}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="8" class="empty">No satsangi has seva recorded in this range.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section class="card stack-card">
+    <h2>Recent sessions</h2>
+    <p class="card-sub">Latest 25 in this range.</p>
+    {% if recent %}
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>Date</th><th>Satsangi</th><th>Where</th><th>Details</th><th>Time</th><th class="num">Hours</th></tr></thead>
+      <tbody>
+      {% for r in recent %}
+        <tr>
+          <td>{{ r.start_time[:10] }}</td>
+          <td>{{ r.username }}</td>
+          <td>{{ 'Home' if r.seva_type == 'Seva at Home' else 'SH' }}</td>
+          <td class="details">{{ r.seva_details or '' }}</td>
+          <td>{{ r.start_time[11:16] }}–{{ r.end_time[11:16] }}</td>
+          <td class="num">{{ r.hours_of_seva | hm }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {% else %}
+      <p class="empty">No seva recorded in this range.</p>
+    {% endif %}
+  </section>
+</main>
+<script type="application/json" id="chart-data">{{ chart_data | tojson }}</script>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='admin.js') }}"></script>{% endblock %}

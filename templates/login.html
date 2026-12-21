@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Sign in · Seva Tracker{% endblock %}
+{% block content %}
+<main class="auth">
+  <h1 class="brand">Seva Tracker</h1>
+  <p class="lede">Sign in to start your seva and keep a record of your hours.</p>
+  {% if signed_in %}
+  <div class="panel signed-in">
+    <p><strong>{{ signed_in }}</strong> is signed in on this device.</p>
+    <div class="signed-in-actions">
+      <a class="btn btn-quiet" href="{{ url_for('dashboard') }}">Continue as {{ signed_in }}</a>
+      <a class="btn btn-quiet" href="{{ url_for('logout') }}">Sign out</a>
+    </div>
+    <p class="hint">Not {{ signed_in }}? Sign in below — {{ signed_in }} will be signed out.</p>
+  </div>
+  {% endif %}
+  <form method="post" class="panel" novalidate>
+    <label for="username">Username</label>
+    <input id="username" name="username" autocomplete="username" required autofocus>
+
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password"
+           placeholder="YYYY-MM-DD" pattern="\d{4}-\d{2}-\d{2}" inputmode="numeric" maxlength="10" required
+           data-date-mask>
+    <p class="hint">Your password is a date written as YYYY-MM-DD.</p>
+
+    <button type="submit" class="btn btn-primary">Sign in</button>
+  </form>
+  <p class="aside">Don't have a login? Contact your seva coordinator.</p>
+</main>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='app.js') }}"></script>{% endblock %}
