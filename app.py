@@ -14,7 +14,7 @@ from functools import wraps
 
 from flask import (Flask, Response, flash, g, redirect, render_template,
                    request, session, url_for)
-from werkzeug.security import generate_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -23,9 +23,10 @@ CSV_PATH = os.path.join(DATA_DIR, "seva_records.csv")
 SCHEMA_PATH = os.path.join(BASE_DIR, "schema.sql")
 SECRET_PATH = os.path.join(DATA_DIR, ".secret_key")
 SATSANGIS_CSV = os.path.join(DATA_DIR, "satsangis.csv")   # user list: hazri_id,username,password,is_admin
+DEFAULT_BRANCH = "Noida"   # used when a satsangi first appears at sign-in, before an import has set their branch
 
 SEVA_TYPES = ["Seva at Home", "SH (Satsang Hall)"]
-CSV_COLUMNS = ["record_id", "user_id", "username", "seva_type", "seva_details",
+CSV_COLUMNS = ["record_id", "hazri_id", "username", "seva_type", "seva_details",
                "start_time", "end_time", "hours_of_seva"]
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
@@ -65,14 +66,33 @@ def close_db(_exc):
         db.close()
 
 
+def table_columns(conn, table):
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
 def init_db():
     with sqlite3.connect(DB_PATH) as conn, open(SCHEMA_PATH) as f:
         conn.execute("PRAGMA journal_mode=WAL")   # many readers + one writer at a time, no "database is locked"
+        # Upgrade older databases. Renames keep all data, and seva_sessions keeps pointing at the right people.
+        # (macOS's SQLite has legacy renames on, which would leave seva_sessions pointing at the old table name.)
+        conn.execute("PRAGMA legacy_alter_table = OFF")
+        if table_columns(conn, "users") and not table_columns(conn, "satsangis"):
+            conn.execute("DROP VIEW IF EXISTS v_seva_hours_by_user")   # recreated by schema.sql below
+            conn.execute("ALTER TABLE users RENAME TO satsangis")
+        for table in ("satsangis", "seva_sessions"):
+            if "user_id" in table_columns(conn, table):
+                conn.execute("DROP VIEW IF EXISTS v_seva_hours_by_user")
+                conn.execute("DROP INDEX IF EXISTS idx_sessions_user")
+                conn.execute(f"ALTER TABLE {table} RENAME COLUMN user_id TO hazri_id")
         conn.executescript(f.read())
-        # Upgrade databases created before these columns existed.
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+        # Add columns that older databases don't have yet.
+        cols = table_columns(conn, "satsangis")
         if "login_token" not in cols:
-            conn.execute("ALTER TABLE users ADD COLUMN login_token TEXT")
+            conn.execute("ALTER TABLE satsangis ADD COLUMN login_token TEXT")
+        if "is_admin" not in cols:
+            conn.execute("ALTER TABLE satsangis ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        if "branch" not in cols:   # everyone already in the table is from Noida
+            conn.execute("ALTER TABLE satsangis ADD COLUMN branch TEXT NOT NULL DEFAULT 'Noida'")
 
 
 # ---------------------------------------------------------------- helpers
@@ -111,10 +131,10 @@ app.jinja_env.filters["hm"] = fmt_hours
 def write_csv():
     """Rewrite data/seva_records.csv with every completed session (all users)."""
     rows = get_db().execute(
-        """SELECT s.record_id, s.user_id, u.username, s.seva_type,
+        """SELECT s.record_id, s.hazri_id, u.username, s.seva_type,
                   COALESCE(s.seva_details, '') AS seva_details,
                   s.start_time, s.end_time, s.hours_of_seva
-           FROM seva_sessions s JOIN users u ON u.user_id = s.user_id
+           FROM seva_sessions s JOIN satsangis u ON u.hazri_id = s.hazri_id
            WHERE s.end_time IS NOT NULL
            ORDER BY s.record_id"""
     ).fetchall()
@@ -132,10 +152,10 @@ def login_required(view):
     other browser still holding the old token is signed out on its next click."""
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if "user_id" not in session:
+        if "hazri_id" not in session:
             return redirect(url_for("login"))
         row = get_db().execute(
-            "SELECT login_token FROM users WHERE user_id = ?", (session["user_id"],)
+            "SELECT login_token FROM satsangis WHERE hazri_id = ?", (session["hazri_id"],)
         ).fetchone()
         if not row:   # old cookie for a user that no longer exists (e.g. database was reset)
             session.clear()
@@ -157,7 +177,7 @@ def current_is_admin():
     """Admin rights come only from satsangis.csv and are re-read on every request,
     so changing is_admin to No takes effect immediately."""
     user = load_satsangis().get(session.get("username", "").lower())
-    return bool(user and user["user_id"] == session.get("user_id") and user["is_admin"])
+    return bool(user and user["hazri_id"] == session.get("hazri_id") and user["is_admin"])
 
 
 def admin_required(view):
@@ -172,10 +192,10 @@ def admin_required(view):
     return wrapped
 
 
-def active_session(user_id):
+def active_session(hazri_id):
     return get_db().execute(
-        "SELECT * FROM seva_sessions WHERE user_id = ? AND end_time IS NULL",
-        (user_id,),
+        "SELECT * FROM seva_sessions WHERE hazri_id = ? AND end_time IS NULL",
+        (hazri_id,),
     ).fetchone()
 
 
@@ -205,29 +225,40 @@ def load_satsangis():
             flag = (row.get("is_admin") or "no").strip().lower()
             if flag not in ("yes", "no"):
                 app.logger.warning("satsangis.csv line %d: is_admin must be Yes or No (got %r), using No", line_no, flag)
-            users[name.lower()] = {"user_id": int(uid), "username": name, "password": pwd,
+            users[name.lower()] = {"hazri_id": int(uid), "username": name, "password": pwd,
                                    "is_admin": flag == "yes"}
     return users
 
 
-def sync_user(user):
-    """Mirror the CSV user into the database so seva records link to a user_id.
+def sync_user(user, branch=None):
+    """Mirror the CSV user into the satsangis table so seva records link to a hazri_id.
+
+    branch is set by the import script. At sign-in it is None: an existing row keeps
+    its branch, and a brand-new row gets DEFAULT_BRANCH until the next import.
 
     If an older row (e.g. from the earlier sign-up page) already uses this username
-    with a different user_id, rename that old row so its seva history is kept.
+    with a different hazri_id, rename that old row so its seva history is kept.
     """
     db = get_db()
     db.execute(
-        "UPDATE users SET username = username || '_old' || user_id "
-        "WHERE username = ? AND user_id <> ?",
-        (user["username"], user["user_id"]),
+        "UPDATE satsangis SET username = username || '_old' || hazri_id "
+        "WHERE username = ? AND hazri_id <> ?",
+        (user["username"], user["hazri_id"]),
     )
+    row = db.execute("SELECT password_hash FROM satsangis WHERE hazri_id = ?", (user["hazri_id"],)).fetchone()
+    if row and check_password_hash(row["password_hash"], user["password"]):
+        pw_hash = row["password_hash"]   # password unchanged; keep the existing hash
+    else:
+        pw_hash = generate_password_hash(user["password"], method="pbkdf2:sha256")
     db.execute(
-        """INSERT INTO users (user_id, username, password_hash, created_at)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(user_id) DO UPDATE SET username = excluded.username,
-                                              password_hash = excluded.password_hash""",
-        (user["user_id"], user["username"], generate_password_hash(user["password"], method="pbkdf2:sha256"), now_str()),
+        """INSERT INTO satsangis (hazri_id, username, password_hash, is_admin, branch, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(hazri_id) DO UPDATE SET username = excluded.username,
+                                               password_hash = excluded.password_hash,
+                                               is_admin = excluded.is_admin,
+                                               branch = COALESCE(?, satsangis.branch)""",
+        (user["hazri_id"], user["username"], pw_hash, int(user["is_admin"]),
+         branch or DEFAULT_BRANCH, now_str(), branch),
     )
     db.commit()
 
@@ -246,14 +277,14 @@ def login():
                 sync_user(user)
                 token = secrets.token_hex(16)
                 db = get_db()
-                if session.get("user_id") and session["user_id"] != user["user_id"]:
+                if session.get("hazri_id") and session["hazri_id"] != user["hazri_id"]:
                     # Switching user on a shared device: end the previous person's login.
-                    db.execute("UPDATE users SET login_token = NULL WHERE user_id = ? AND login_token = ?",
-                               (session["user_id"], session.get("token", "")))
-                db.execute("UPDATE users SET login_token = ? WHERE user_id = ?", (token, user["user_id"]))
+                    db.execute("UPDATE satsangis SET login_token = NULL WHERE hazri_id = ? AND login_token = ?",
+                               (session["hazri_id"], session.get("token", "")))
+                db.execute("UPDATE satsangis SET login_token = ? WHERE hazri_id = ?", (token, user["hazri_id"]))
                 db.commit()
                 session.clear()
-                session["user_id"] = user["user_id"]
+                session["hazri_id"] = user["hazri_id"]
                 session["username"] = user["username"]
                 session["token"] = token
                 session["is_admin"] = user["is_admin"]
@@ -261,9 +292,9 @@ def login():
             flash("Username or password is incorrect.", "error")
     # Someone already signed in on this browser? Offer to continue or switch user.
     signed_in = None
-    if "user_id" in session:
-        row = get_db().execute("SELECT login_token FROM users WHERE user_id = ?",
-                               (session["user_id"],)).fetchone()
+    if "hazri_id" in session:
+        row = get_db().execute("SELECT login_token FROM satsangis WHERE hazri_id = ?",
+                               (session["hazri_id"],)).fetchone()
         if row and row["login_token"] and secrets.compare_digest(row["login_token"], session.get("token", "")):
             signed_in = session["username"]
         else:
@@ -273,9 +304,9 @@ def login():
 
 @app.route("/logout")
 def logout():
-    if "user_id" in session:
-        get_db().execute("UPDATE users SET login_token = NULL WHERE user_id = ? AND login_token = ?",
-                         (session["user_id"], session.get("token", "")))
+    if "hazri_id" in session:
+        get_db().execute("UPDATE satsangis SET login_token = NULL WHERE hazri_id = ? AND login_token = ?",
+                         (session["hazri_id"], session.get("token", "")))
         get_db().commit()
     session.clear()
     flash("You have signed out.", "ok")
@@ -286,16 +317,16 @@ def logout():
 @app.route("/dashboard")
 @login_required
 def dashboard():
-    uid = session["user_id"]
+    uid = session["hazri_id"]
     db = get_db()
     history = db.execute(
         """SELECT * FROM seva_sessions
-           WHERE user_id = ? AND end_time IS NOT NULL
+           WHERE hazri_id = ? AND end_time IS NOT NULL
            ORDER BY record_id DESC LIMIT 50""",
         (uid,),
     ).fetchall()
     totals = db.execute(
-        "SELECT * FROM v_seva_hours_by_user WHERE user_id = ?", (uid,)
+        "SELECT * FROM v_seva_hours_by_user WHERE hazri_id = ?", (uid,)
     ).fetchone()
     session["is_admin"] = current_is_admin()
     return render_template(
@@ -310,7 +341,7 @@ def dashboard():
 @app.route("/start", methods=["POST"])
 @login_required
 def start_seva():
-    uid = session["user_id"]
+    uid = session["hazri_id"]
     seva_type = request.form.get("seva_type")
     details = request.form.get("seva_details", "").strip()[:500] or None
     if seva_type not in SEVA_TYPES:
@@ -319,7 +350,7 @@ def start_seva():
         flash("A seva is already in progress. Stop it before starting a new one.", "error")
     else:
         get_db().execute(
-            """INSERT INTO seva_sessions (user_id, seva_type, seva_details, start_time)
+            """INSERT INTO seva_sessions (hazri_id, seva_type, seva_details, start_time)
                VALUES (?, ?, ?, ?)""",
             (uid, seva_type, details, now_str()),
         )
@@ -331,7 +362,7 @@ def start_seva():
 @app.route("/stop", methods=["POST"])
 @login_required
 def stop_seva():
-    uid = session["user_id"]
+    uid = session["hazri_id"]
     current = active_session(uid)
     if not current:
         flash("No seva is in progress.", "error")
@@ -353,13 +384,13 @@ def stop_seva():
 def export_csv():
     """Download the signed-in user's own records as CSV."""
     rows = get_db().execute(
-        """SELECT s.record_id, s.user_id, u.username, s.seva_type,
+        """SELECT s.record_id, s.hazri_id, u.username, s.seva_type,
                   COALESCE(s.seva_details, '') AS seva_details,
                   s.start_time, s.end_time, s.hours_of_seva
-           FROM seva_sessions s JOIN users u ON u.user_id = s.user_id
-           WHERE s.user_id = ? AND s.end_time IS NOT NULL
+           FROM seva_sessions s JOIN satsangis u ON u.hazri_id = s.hazri_id
+           WHERE s.hazri_id = ? AND s.end_time IS NOT NULL
            ORDER BY s.record_id""",
-        (session["user_id"],),
+        (session["hazri_id"],),
     ).fetchall()
 
     def generate():
@@ -397,7 +428,7 @@ def admin():
     since = (today - timedelta(days=days - 1)).isoformat() if days else "0000-00-00"
 
     done = db.execute(
-        """SELECT s.user_id, s.seva_type, s.start_time, s.hours_of_seva
+        """SELECT s.hazri_id, s.seva_type, s.start_time, s.hours_of_seva
            FROM seva_sessions s
            WHERE s.end_time IS NOT NULL AND substr(s.start_time, 1, 10) >= ?""",
         (since,),
@@ -406,17 +437,17 @@ def admin():
     # Every satsangi in the CSV, including those with no seva yet.
     people = {}
     for u in load_satsangis().values():
-        people[u["user_id"]] = {"user_id": u["user_id"], "username": u["username"],
+        people[u["hazri_id"]] = {"hazri_id": u["hazri_id"], "username": u["username"],
                                 "is_admin": u["is_admin"], "sessions": 0,
                                 "home": 0.0, "sh": 0.0, "last": None, "active": None}
-    for r in db.execute("SELECT user_id, username FROM users"):
-        people.setdefault(r["user_id"], {"user_id": r["user_id"], "username": r["username"],
+    for r in db.execute("SELECT hazri_id, username FROM satsangis"):
+        people.setdefault(r["hazri_id"], {"hazri_id": r["hazri_id"], "username": r["username"],
                                          "is_admin": False, "sessions": 0, "home": 0.0,
                                          "sh": 0.0, "last": None, "active": None})
 
     by_day = {}
     for r in done:
-        p = people.get(r["user_id"])
+        p = people.get(r["hazri_id"])
         if p is None:
             continue
         key = "home" if r["seva_type"] == "Seva at Home" else "sh"
@@ -427,9 +458,9 @@ def admin():
         d = by_day.setdefault(day, {"home": 0.0, "sh": 0.0})
         d[key] += r["hours_of_seva"] or 0
 
-    for r in db.execute("SELECT user_id, seva_type, start_time FROM seva_sessions WHERE end_time IS NULL"):
-        if r["user_id"] in people:
-            people[r["user_id"]]["active"] = {"seva_type": r["seva_type"], "start_time": r["start_time"]}
+    for r in db.execute("SELECT hazri_id, seva_type, start_time FROM seva_sessions WHERE end_time IS NULL"):
+        if r["hazri_id"] in people:
+            people[r["hazri_id"]]["active"] = {"seva_type": r["seva_type"], "start_time": r["start_time"]}
 
     # Continuous run of days for the time chart (missing days = 0).
     if days:
@@ -463,7 +494,7 @@ def admin():
     }
 
     recent = db.execute(
-        """SELECT s.*, u.username FROM seva_sessions s JOIN users u ON u.user_id = s.user_id
+        """SELECT s.*, u.username FROM seva_sessions s JOIN satsangis u ON u.hazri_id = s.hazri_id
            WHERE s.end_time IS NOT NULL AND substr(s.start_time, 1, 10) >= ?
            ORDER BY s.start_time DESC LIMIT 25""",
         (since,),
@@ -498,6 +529,26 @@ def server_error(err):
     app.logger.exception("Internal error: %s", err)
     return ("Something went wrong. Check the Terminal window for the error details, "
             "then go back to the Seva Tracker home page."), 500
+
+
+def import_satsangis(branch):
+    """Load satsangis.csv into the satsangis table, marking everyone in it with this branch.
+
+    Adds anyone missing and updates username, password, is_admin and branch of everyone
+    listed. Rows that are not in the CSV are left alone so their seva history is kept.
+    Returns (added, updated, not_in_csv) lists of usernames.
+    """
+    with app.app_context():
+        db = get_db()
+        before = {r["hazri_id"]: r["username"] for r in db.execute("SELECT hazri_id, username FROM satsangis")}
+        csv_users = list(load_satsangis().values())
+        for u in csv_users:
+            sync_user(u, branch)
+        added = [u["username"] for u in csv_users if u["hazri_id"] not in before]
+        updated = [u["username"] for u in csv_users if u["hazri_id"] in before]
+        in_csv = {u["hazri_id"] for u in csv_users}
+        not_in_csv = [name for hid, name in before.items() if hid not in in_csv]
+    return added, updated, not_in_csv
 
 
 init_db()
