@@ -3,7 +3,7 @@
 {% block content %}
 <header class="top">
   <span class="brand-sm">Seva Tracker</span>
-  <span class="who">Signed in as <strong>{{ session.username }}</strong> (Hazri ID {{ session.user_id }})
+  <span class="who">Signed in as <strong>{{ session.username }}</strong> (Hazri ID {{ session.hazri_id }})
     {% if session.is_admin %}<a href="{{ url_for('admin') }}">Admin dashboard</a>{% endif %}
     <a href="{{ url_for('logout') }}">Sign out</a></span>
 </header>
