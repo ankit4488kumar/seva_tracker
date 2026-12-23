@@ -77,7 +77,7 @@
       {% for p in rows %}
         <tr>
           <td>{{ p.username }} {% if p.is_admin %}<span class="pill pill-admin">admin</span>{% endif %}</td>
-          <td class="muted">{{ p.user_id }}</td>
+          <td class="muted">{{ p.hazri_id }}</td>
           <td class="num">{{ p.sessions }}</td>
           <td class="num">{{ p.home | hm }}</td>
           <td class="num">{{ p.sh | hm }}</td>
